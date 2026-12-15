@@ -149,25 +149,39 @@ function relaunchApp() {
 // chaque ecriture, regroupees pour eviter de spammer l'API.
 let gdrivePushTimer = null;
 
+function runGdriveSync() {
+  if (!gdrive.isConnected()) {
+    return;
+  }
+  gdrive
+    .syncOnce(getDataDir())
+    .then((res) => {
+      if (res?.ok && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("gdrive:synced", gdrive.getStatus(), res.pulled > 0);
+      }
+    })
+    .catch(() => {});
+}
+
 function scheduleGdrivePush() {
   if (!gdrive.isConnected()) {
     return;
   }
   clearTimeout(gdrivePushTimer);
-  gdrivePushTimer = setTimeout(() => {
-    gdrive
-      .syncOnce(getDataDir())
-      .then((res) => {
-        if (res?.ok && mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send("gdrive:synced", gdrive.getStatus());
-        }
-      })
-      .catch(() => {});
-  }, 10000);
+  gdrivePushTimer = setTimeout(runGdriveSync, 10000);
 }
+
+// Les deux PC peuvent tourner en meme temps : on synchronise aussi toutes les
+// 5 minutes, pour que chacun voie vite ce que l'autre a fait (et que les
+// conflits restent petits).
+const GDRIVE_PERIODIC_MS = 5 * 60 * 1000;
+setInterval(runGdriveSync, GDRIVE_PERIODIC_MS).unref?.();
 
 // Conversations Claude synchronisees : celles des dossiers de projets connus du
 // lanceur (historique et onglets ouverts), pas tout l'historique de Claude.
+claudeSync.setOpenConversationsProvider(() =>
+  Array.from(sessions.values()).filter((s) => s.profileId === "claude").map((s) => s.conversationId)
+);
 claudeSync.setCwdProvider(() => [
   ...Array.from(sessions.values()).filter((s) => s.profileId === "claude").map((s) => s.cwd),
   ...loadHistoryIndex().filter((entry) => entry.profileId === "claude").map((entry) => entry.cwd)

@@ -8192,6 +8192,13 @@ async function pollArtifacts() {
 // Notes de version affichees apres une mise a jour. La cle est le numero de
 // version, la valeur la liste des nouveautes a montrer.
 const CHANGELOG = {
+  "0.1.47": [
+    "Tes deux PC peuvent travailler en même temps : les conversations Claude sont fusionnées au lieu d'être écrasées, rien de ce qui est fait sur un PC n'est perdu.",
+    "Si la même conversation avance sur les deux PC, Claude garde les deux suites (deux branches) au lieu d'en effacer une.",
+    "La mémoire du projet (index MEMORY.md) et l'historique sont fusionnés de la même façon.",
+    "Synchronisation automatique toutes les 5 minutes : chaque PC voit vite ce que l'autre a fait.",
+    "Une conversation ouverte dans un onglet n'est plus jamais réécrite pendant que Claude y travaille, et la synchro ne dépend plus de l'heure de tes PC."
+  ],
   "0.1.46": [
     "Retrouve ton travail sur tous tes PC : connecte ton compte Google en un clic (roue dentée → Synchronisation), plus rien à configurer. Tout est rangé dans un dossier privé de ton propre Google Drive.",
     "Tes conversations avec Claude te suivent : sur ton autre PC, « Reprendre » dans l'Historique rouvre la vraie conversation, même si le projet n'est pas au même endroit.",

@@ -93,7 +93,8 @@ Roue dentee > « Synchronisation » > **Se connecter avec Google** (propose auss
 - Synchronises : reglages, historique (fusionne entree par entree entre les PC), transcriptions, et les **conversations Claude** (avec la memoire du projet) des dossiers utilises dans le lanceur.
 - Les conversations sont rangees par projet (depot Git d'origine, sinon nom du dossier) et reposees au bon endroit sur l'autre PC juste avant le lancement de Claude : `--continue` et « Reprendre » retrouvent la vraie conversation meme si le projet n'est pas au meme chemin.
 - Pas encore synchronises : les fichiers des projets eux-memes, et les onglets ouverts (propres a chaque PC).
-- Synchro au demarrage, apres chaque activite (10 s de calme) et a la fermeture.
+- Synchro au demarrage, apres chaque activite (10 s de calme), toutes les 5 minutes et a la fermeture.
+- Les deux PC peuvent travailler en meme temps : chaque PC retient l'etat de la derniere synchro (empreinte md5 du Drive, date locale) et sait qui a change, sans dependre de l'horloge des PC. Conversations Claude, index de la memoire (`MEMORY.md`) et historique sont fusionnes sans perte (une conversation qui avance sur les deux PC devient deux branches) ; les autres fichiers suivent « le plus recent gagne ». Une conversation ouverte dans un onglet n'est jamais reecrite, et les doublons crees en meme temps sur le Drive sont fusionnes puis supprimes.
 
 Pour le mainteneur : l'identifiant OAuth (client « Application de bureau ») est dans `build/google-oauth.json`, hors depot ; `npm run release` refuse de publier sans lui. Pages exigees par Google : https://ia-cli-launcher.ldmstreaming.com (sources dans `site/`).
 

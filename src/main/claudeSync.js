@@ -21,11 +21,116 @@ const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MTIME_TOLERANCE = 2000;
 
 let cwdProvider = () => [];
+let openConversationsProvider = () => [];
 
 // main.js fournit les dossiers de projets connus du lanceur (historique,
 // onglets) : on ne synchronise que ceux-la, pas tout l'historique de Claude.
 function setCwdProvider(provider) {
   cwdProvider = typeof provider === "function" ? provider : () => [];
+}
+
+// main.js fournit les conversations ouvertes dans un onglet de CE PC : on ne
+// reecrit jamais leur fichier pendant que Claude y ecrit.
+function setOpenConversationsProvider(provider) {
+  openConversationsProvider = typeof provider === "function" ? provider : () => [];
+}
+
+function openConversationFiles() {
+  const out = new Set();
+  try {
+    for (const id of openConversationsProvider()) {
+      if (id) {
+        out.add(`${String(id).toLowerCase()}.jsonl`);
+      }
+    }
+  } catch {}
+  return out;
+}
+
+// --- Fusion sans perte (deux PC qui travaillent en meme temps) --------------
+// Une conversation (.jsonl) n'est jamais ecrasee : on garde toutes les lignes
+// des deux cotes (les messages portent un uuid, les autres lignes sont
+// comparees telles quelles). Si la meme conversation a avance sur les deux PC,
+// Claude la voit comme deux branches : rien n'est perdu. Meme principe pour
+// l'index de la memoire (MEMORY.md), ligne par ligne.
+
+function isMergeable(name) {
+  const file = String(name || "");
+  return file.endsWith(".jsonl") || /(^|~|__)MEMORY\.md$/.test(file);
+}
+
+// Lignes completes seulement : une derniere ligne sans retour a la ligne est
+// en cours d'ecriture par Claude, on l'ignore (elle viendra a la synchro suivante).
+function completeLines(text) {
+  const lines = String(text || "").split("\n");
+  lines.pop();
+  return lines.map((line) => line.replace(/\r$/, "")).filter((line) => line.trim());
+}
+
+function jsonlKey(line) {
+  try {
+    const obj = JSON.parse(line);
+    return obj && obj.uuid ? `u:${obj.uuid}` : `l:${line}`;
+  } catch {
+    return null; // ligne illisible : jamais recopiee
+  }
+}
+
+// target garde son ordre ; on ajoute a la fin ce que incoming a en plus.
+// Renvoie le texte fusionne, ou null si target contient deja tout.
+function mergeText(name, targetText, incomingText) {
+  const jsonl = String(name || "").endsWith(".jsonl");
+  const target = String(targetText || "");
+  const keyOf = jsonl ? jsonlKey : (line) => `l:${line.trim()}`;
+  const known = new Set();
+  for (const line of target.split("\n")) {
+    const key = line.trim() ? keyOf(line.replace(/\r$/, "")) : null;
+    if (key) {
+      known.add(key);
+    }
+  }
+  const extra = [];
+  const incoming = jsonl ? completeLines(incomingText) : String(incomingText || "").split(/\r?\n/).filter((l) => l.trim());
+  for (const line of incoming) {
+    const key = keyOf(line);
+    if (key && !known.has(key)) {
+      known.add(key);
+      extra.push(line);
+    }
+  }
+  if (!extra.length) {
+    return null;
+  }
+  const sep = target && !target.endsWith("\n") ? "\n" : "";
+  return `${target}${sep}${extra.join("\n")}\n`;
+}
+
+// Fusionne src dans dest (fichier mergeable). Renvoie true si dest a change.
+function mergeInto(src, dest, name) {
+  try {
+    const srcStat = fs.statSync(src);
+    if (!srcStat.isFile() || srcStat.size > MAX_FILE_BYTES) {
+      return false;
+    }
+    let destText = "";
+    try {
+      destText = fs.readFileSync(dest, "utf8");
+    } catch {}
+    const merged = mergeText(name, destText, fs.readFileSync(src, "utf8"));
+    if (merged === null) {
+      return false;
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, merged, "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Copie (ou fusion pour les conversations et l'index memoire) src -> dest.
+function transfer(src, dest, name) {
+  return isMergeable(name) ? mergeInto(src, dest, name) : copyIfNewer(src, dest);
 }
 
 function cacheRoot() {
@@ -216,7 +321,7 @@ function collect() {
     for (const account of claudeAccounts.allConfigDirs()) {
       const projectDir = path.join(account.configDir, "projects", encodeCwd(resolved));
       for (const { src, cacheName } of projectFiles(projectDir)) {
-        if (copyIfNewer(src, path.join(cacheRoot(), key, cacheName))) {
+        if (transfer(src, path.join(cacheRoot(), key, cacheName), cacheName)) {
           copied += 1;
         }
       }
@@ -236,13 +341,14 @@ function materialize({ cwd, configDir, conversationId = "" }) {
   const projectDir = path.join(configDir, "projects", encodeCwd(resolved));
   const key = projectKey(resolved);
   let placed = 0;
+  const open = openConversationFiles();
   if (validKey(key)) {
     let files = [];
     try {
       files = fs.readdirSync(path.join(cacheRoot(), key));
     } catch {}
     for (const file of files) {
-      if (validFile(file) && copyIfNewer(path.join(cacheRoot(), key, file), cacheNameToProjectPath(projectDir, file))) {
+      if (validFile(file) && !open.has(file.toLowerCase()) && transfer(path.join(cacheRoot(), key, file), cacheNameToProjectPath(projectDir, file), file)) {
         placed += 1;
       }
     }
@@ -255,7 +361,7 @@ function materialize({ cwd, configDir, conversationId = "" }) {
       for (const other of fs.readdirSync(cacheRoot())) {
         const candidate = path.join(cacheRoot(), other, `${id}.jsonl`);
         if (validKey(other) && fs.existsSync(candidate)) {
-          if (copyIfNewer(candidate, path.join(projectDir, `${id}.jsonl`))) {
+          if (transfer(candidate, path.join(projectDir, `${id}.jsonl`), `${id}.jsonl`)) {
             placed += 1;
           }
           break;
@@ -266,8 +372,36 @@ function materialize({ cwd, configDir, conversationId = "" }) {
   return placed;
 }
 
+// Cache -> config Claude, juste apres une synchro : pour chaque projet connu
+// et chaque compte Claude qui a deja ce projet, on y pose ce qui vient de
+// l'autre PC (sauf les conversations ouvertes ici en ce moment). Le cache et
+// la config restent alignes, la fenetre de conflit se reduit a l'intervalle
+// entre deux synchros.
+function distribute() {
+  let placed = 0;
+  const seen = new Set();
+  for (const cwd of cwdProvider()) {
+    const resolved = path.resolve(String(cwd || ""));
+    if (!cwd || seen.has(resolved.toLowerCase())) {
+      continue;
+    }
+    seen.add(resolved.toLowerCase());
+    for (const account of claudeAccounts.allConfigDirs()) {
+      const projectDir = path.join(account.configDir, "projects", encodeCwd(resolved));
+      if (fs.existsSync(projectDir)) {
+        placed += materialize({ cwd: resolved, configDir: account.configDir });
+      }
+    }
+  }
+  return placed;
+}
+
 module.exports = {
   setCwdProvider,
+  setOpenConversationsProvider,
+  isMergeable,
+  mergeText,
+  distribute,
   projectKey,
   isRemoteName,
   remoteToLocalPath,

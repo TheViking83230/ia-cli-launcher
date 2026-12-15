@@ -293,6 +293,10 @@ async function disconnect() {
   }
   cachedAccessToken = null;
   saveSettings({ refreshToken: "", email: "" });
+  // Un autre compte Google pourra etre connecte : l'etat de synchro ne vaut plus.
+  try {
+    fs.unlinkSync(syncStatePath());
+  } catch {}
   return { ok: true };
 }
 
@@ -341,7 +345,7 @@ async function driveListAppData() {
     const token = await getAccessToken();
     const params = new URLSearchParams({
       spaces: "appDataFolder",
-      fields: "nextPageToken,files(id,name,modifiedTime,size)",
+      fields: "nextPageToken,files(id,name,modifiedTime,size,md5Checksum)",
       pageSize: "1000"
     });
     if (pageToken) {
@@ -389,7 +393,7 @@ async function driveUpload({ fileId = "", name, buffer }) {
       data,
       Buffer.from(`\r\n--${boundary}--`, "utf8")
     ]);
-    const res = await fetch(`${target}?uploadType=multipart&fields=id,modifiedTime`, {
+    const res = await fetch(`${target}?uploadType=multipart&fields=id,modifiedTime,md5Checksum`, {
       method,
       headers: { Authorization: `Bearer ${token}`, "Content-Type": `multipart/related; boundary=${boundary}` },
       body
@@ -401,7 +405,7 @@ async function driveUpload({ fileId = "", name, buffer }) {
     return json;
   }
 
-  const start = await fetch(`${target}?uploadType=resumable&fields=id,modifiedTime`, {
+  const start = await fetch(`${target}?uploadType=resumable&fields=id,modifiedTime,md5Checksum`, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -427,10 +431,27 @@ async function driveUpload({ fileId = "", name, buffer }) {
   return json;
 }
 
+async function driveDelete(fileId) {
+  const token = await getAccessToken();
+  const res = await fetch(`${DRIVE_FILES}/${fileId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (!res.ok && res.status !== 404) {
+    throw new Error("Suppression Drive impossible.");
+  }
+}
+
 // --- Synchronisation bidirectionnelle --------------------------------------
-// Par fichier, le plus recent gagne (tolerance 2 s), sauf l'historique qui est
-// fusionne entree par entree (deux PC ne s'effacent plus mutuellement).
-// sessions.json (onglets ouverts sur CE PC) n'est plus synchronise.
+// Les deux PC peuvent travailler EN MEME TEMPS. On ne se fie donc pas a
+// l'horloge des PC : pour chaque fichier, on retient l'etat de la derniere
+// synchro (empreinte md5 cote Drive, date de modification cote local) et on
+// sait ainsi qui a change depuis :
+//   - un seul cote a change -> on recopie dans l'autre sens ;
+//   - les deux ont change   -> fusion sans perte pour les conversations
+//     Claude, l'index de la memoire et l'historique ; sinon le plus recent
+//     gagne (reglages, transcriptions : rarement modifies des deux cotes).
+// sessions.json (onglets ouverts sur CE PC) n'est pas synchronise.
 
 const LAUNCHER_FILES = ["profiles.json", "history.json"];
 const MAX_HISTORY = 500;
@@ -438,6 +459,10 @@ const MAX_HISTORY = 500;
 // Fichiers compresses sur le Drive (conversations : texte JSON tres repetitif).
 function isCompressed(remoteName) {
   return claudeSync.isRemoteName(remoteName);
+}
+
+function isMergeableName(remoteName) {
+  return remoteName === "history.json" || (claudeSync.isRemoteName(remoteName) && claudeSync.isMergeable(remoteName));
 }
 
 // Convertit un nom Drive en chemin local (et sert aussi a valider un nom connu).
@@ -479,12 +504,36 @@ function listLocalFiles(dataDir) {
   return out;
 }
 
-// Aligne le mtime local sur celui du Drive pour eviter le ping-pong push/pull.
-function touchLocal(localPath, isoTime) {
+// Etat de la derniere synchro, par fichier : { md5, mtime }. Propre a ce PC.
+function syncStatePath() {
+  return path.join(app.getPath("userData"), "gdrive-state.json");
+}
+
+function loadSyncState() {
   try {
-    const t = new Date(isoTime);
-    fs.utimesSync(localPath, t, t);
+    const data = JSON.parse(fs.readFileSync(syncStatePath(), "utf8"));
+    return data && typeof data === "object" ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSyncState(state) {
+  try {
+    fs.writeFileSync(syncStatePath(), JSON.stringify(state), "utf8");
   } catch {}
+}
+
+function localMtime(localPath) {
+  try {
+    return fs.statSync(localPath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function md5(buffer) {
+  return crypto.createHash("md5").update(buffer).digest("hex");
 }
 
 function readJsonArray(buffer) {
@@ -515,14 +564,81 @@ function mergeHistory(localEntries, remoteEntries) {
     .slice(0, MAX_HISTORY);
 }
 
+function decodeRemote(buffer, remoteName) {
+  return isCompressed(remoteName) ? zlib.gunzipSync(buffer) : buffer;
+}
+
 function writeLocal(localPath, buffer, remoteName) {
   fs.mkdirSync(path.dirname(localPath), { recursive: true });
-  fs.writeFileSync(localPath, isCompressed(remoteName) ? zlib.gunzipSync(buffer) : buffer);
+  fs.writeFileSync(localPath, decodeRemote(buffer, remoteName));
 }
 
 function readForUpload(localPath, remoteName) {
   const data = fs.readFileSync(localPath);
   return isCompressed(remoteName) ? zlib.gzipSync(data) : data;
+}
+
+// Fusionne un contenu distant (deja decompresse) dans le fichier local.
+// Renvoie { localChanged, remoteMissing } : remoteMissing = le Drive n'a pas
+// tout ce que ce PC a (il faut renvoyer). Les deux PC peuvent avoir les memes
+// lignes dans un ordre different : ce n'est pas une difference (sinon ils se
+// renverraient le fichier sans fin).
+function mergeIntoLocal(localPath, remoteName, remoteData) {
+  let localText = "";
+  try {
+    localText = fs.readFileSync(localPath, "utf8");
+  } catch {}
+  const remoteText = remoteData.toString("utf8");
+  let merged;
+  let remoteMissing;
+  if (remoteName === "history.json") {
+    const localEntries = readJsonArray(localText);
+    const remoteEntries = readJsonArray(remoteText);
+    const result = JSON.stringify(mergeHistory(localEntries, remoteEntries), null, 2);
+    merged = result !== JSON.stringify(localEntries, null, 2) ? result : null;
+    remoteMissing = result !== JSON.stringify(mergeHistory([], remoteEntries), null, 2);
+  } else {
+    merged = claudeSync.mergeText(remoteName, localText, remoteText);
+    remoteMissing = claudeSync.mergeText(remoteName, remoteText, localText) !== null;
+  }
+  if (merged !== null) {
+    fs.mkdirSync(path.dirname(localPath), { recursive: true });
+    fs.writeFileSync(localPath, merged, "utf8");
+  }
+  return { localChanged: merged !== null, remoteMissing };
+}
+
+// Plusieurs fichiers du meme nom sur le Drive : arrive quand les deux PC creent
+// le meme fichier au meme moment. On garde le plus recent ; les autres sont
+// fusionnes en local (si fusionnables) puis supprimes du Drive.
+async function collapseDuplicates(dataDir, remoteFiles) {
+  const groups = new Map();
+  for (const f of remoteFiles) {
+    if (!groups.has(f.name)) {
+      groups.set(f.name, []);
+    }
+    groups.get(f.name).push(f);
+  }
+  const keep = new Map();
+  for (const [name, files] of groups) {
+    files.sort((a, b) => (Date.parse(b.modifiedTime) || 0) - (Date.parse(a.modifiedTime) || 0));
+    keep.set(name, files[0]);
+    const localPath = files.length > 1 ? remoteToLocalPath(dataDir, name) : null;
+    if (!localPath) {
+      continue;
+    }
+    for (const extra of files.slice(1)) {
+      try {
+        if (isMergeableName(name)) {
+          mergeIntoLocal(localPath, name, decodeRemote(await driveDownload(extra.id), name));
+        }
+        await driveDelete(extra.id);
+      } catch (err) {
+        console.warn(`[gdrive] doublon ${name} : ${err?.message || err}`);
+      }
+    }
+  }
+  return keep;
 }
 
 let syncing = false;
@@ -539,16 +655,14 @@ async function syncOnce(dataDir) {
   let pulled = 0;
   let pushed = 0;
   let pulledHistory = false;
+  let pulledClaude = false;
   try {
     // Conversations Claude des projets du lanceur -> cache de synchro.
     claudeSync.collect();
 
-    const remoteFiles = await driveListAppData();
-    const remoteByName = new Map();
-    for (const f of remoteFiles) {
-      remoteByName.set(f.name, { id: f.id, mtime: Date.parse(f.modifiedTime) || 0 });
-    }
+    const remoteByName = await collapseDuplicates(dataDir, await driveListAppData());
     const localByName = listLocalFiles(dataDir);
+    const state = loadSyncState();
 
     const allNames = new Set([...remoteByName.keys(), ...localByName.keys()]);
     for (const name of allNames) {
@@ -560,47 +674,77 @@ async function syncOnce(dataDir) {
       }
       const remote = remoteByName.get(name);
       const local = localByName.get(name);
+      const known = state[name];
 
       try {
-        if (name === "history.json" && remote && local && Math.abs(remote.mtime - local.mtime) > 2000) {
-          // Historique : fusion au lieu d'ecraser.
-          const remoteEntries = readJsonArray(await driveDownload(remote.id));
-          const localEntries = readJsonArray(fs.readFileSync(localPath));
-          const merged = JSON.stringify(mergeHistory(localEntries, remoteEntries), null, 2);
-          if (merged !== JSON.stringify(localEntries, null, 2)) {
-            fs.writeFileSync(localPath, merged, "utf8");
-            pulled += 1;
-            pulledHistory = true;
-          }
-          const updated = merged !== JSON.stringify(remoteEntries, null, 2)
-            ? await driveUpload({ fileId: remote.id, buffer: Buffer.from(merged, "utf8") })
-            : null;
-          if (updated) {
+        // Contenu identique des deux cotes (ex. premiere synchro apres mise a
+        // jour) : on note juste l'etat.
+        if (remote && local && !known && remote.md5Checksum &&
+            remote.md5Checksum === md5(readForUpload(local.localPath, name))) {
+          state[name] = { md5: remote.md5Checksum, mtime: local.mtime };
+          continue;
+        }
+
+        const remoteChanged = Boolean(remote) && (!known || known.md5 !== remote.md5Checksum);
+        const localChanged = Boolean(local) && (!known || Math.abs(known.mtime - local.mtime) > 1);
+        let remoteMd5 = remote?.md5Checksum || "";
+        let pulledThis = false;
+
+        if (remote && !local) {
+          // Nouveau fichier venu de l'autre PC.
+          writeLocal(localPath, await driveDownload(remote.id), name);
+          pulledThis = true;
+        } else if (local && !remote) {
+          // Nouveau fichier de ce PC.
+          const result = await driveUpload({ name, buffer: readForUpload(local.localPath, name) });
+          remoteMd5 = result?.md5Checksum || "";
+          pushed += 1;
+        } else if (remoteChanged && isMergeableName(name)) {
+          // Le Drive a bouge (l'autre PC a avance, et peut-etre celui-ci aussi) :
+          // fusion sans perte, jamais d'ecrasement, puis envoi du resultat.
+          const merge = mergeIntoLocal(localPath, name, decodeRemote(await driveDownload(remote.id), name));
+          pulledThis = merge.localChanged;
+          if (merge.remoteMissing) {
+            const result = await driveUpload({ fileId: remote.id, buffer: readForUpload(localPath, name) });
+            remoteMd5 = result?.md5Checksum || "";
             pushed += 1;
           }
-          touchLocal(localPath, updated?.modifiedTime || new Date(remote.mtime).toISOString());
-        } else if (remote && (!local || remote.mtime > local.mtime + 2000)) {
-          // Absent en local, ou plus recent sur le Drive -> on tire.
+        } else if (remoteChanged && (!localChanged || (Date.parse(remote.modifiedTime) || 0) > local.mtime)) {
+          // Seul le Drive a change (ou conflit sur un fichier non fusionnable
+          // et le Drive est plus recent) -> on tire.
           writeLocal(localPath, await driveDownload(remote.id), name);
-          touchLocal(localPath, new Date(remote.mtime).toISOString());
+          pulledThis = true;
+        } else if (localChanged) {
+          // Seul ce PC a change (ou conflit et ce PC est plus recent) -> on pousse.
+          const result = await driveUpload({ fileId: remote.id, buffer: readForUpload(local.localPath, name) });
+          remoteMd5 = result?.md5Checksum || "";
+          pushed += 1;
+        }
+
+        if (pulledThis) {
           pulled += 1;
           if (name === "history.json") {
             pulledHistory = true;
           }
-        } else if (local && (!remote || local.mtime > remote.mtime + 2000)) {
-          // Absent du Drive, ou plus recent en local -> on pousse.
-          const result = await driveUpload({ fileId: remote?.id || "", name, buffer: readForUpload(local.localPath, name) });
-          if (result?.modifiedTime) {
-            touchLocal(local.localPath, result.modifiedTime);
+          if (claudeSync.isRemoteName(name)) {
+            pulledClaude = true;
           }
-          pushed += 1;
         }
+        state[name] = { md5: remoteMd5, mtime: localMtime(localPath) };
       } catch (err) {
         // Un fichier en echec n'arrete pas la synchro des autres.
         console.warn(`[gdrive] ${name} : ${err?.message || err}`);
       }
     }
 
+    saveSyncState(state);
+    // Ce qui vient de l'autre PC est pose tout de suite dans les dossiers
+    // Claude de ce PC (sauf les conversations ouvertes en ce moment).
+    if (pulledClaude) {
+      try {
+        claudeSync.distribute();
+      } catch {}
+    }
     saveSettings({ lastSync: Date.now() });
     return { ok: true, pulled, pushed, pulledHistory, lastSync: Date.now() };
   } catch (err) {
