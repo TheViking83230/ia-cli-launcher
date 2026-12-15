@@ -6,7 +6,8 @@ function pick(winValue, linuxValue) {
 }
 
 // Installe une CLI npm en global.
-// Sous Windows : npm est suppose present (fourni avec Node.js).
+// Sous Windows : si npm est absent, Node.js LTS est installe juste avant
+// (voir platform.withNodeBootstrap, applique a toute installation via npm).
 // Sous Linux : si npm est absent, on amorce Node.js (LTS) via NodeSource/apt
 // (mot de passe sudo demande dans le terminal), puis on installe en sudo.
 function npmGlobalInstall(pkg) {

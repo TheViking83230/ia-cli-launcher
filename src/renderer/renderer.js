@@ -921,6 +921,7 @@ async function refreshUsageBar() {
   if (token !== usageRequestToken) {
     return;
   }
+  session.lastUsage = data;
   renderUsageBar(session, profile, data);
 }
 
@@ -2151,6 +2152,17 @@ async function closeSession(id) {
 
   if (session.spec) {
     lastClosedSpec = { ...session.spec, title: session.title };
+    // Reprise rapide : on note la conversation pour la rouvrir telle quelle
+    // (cache d'Anthropic encore chaud quelques minutes = reprise peu couteuse).
+    if (session.type === "terminal" && sessionProfileId(session) === "claude") {
+      try {
+        const info = await window.launcher.getConversationInfo(id);
+        if (info?.conversationId) {
+          lastClosedSpec.resumeConversationId = info.conversationId;
+          flashStatus("Onglet fermé · Ctrl+Maj+T pour le rouvrir : dans les 5 minutes, la reprise coûte presque rien (cache encore chaud).");
+        }
+      } catch {}
+    }
   }
 
   // Si l'onglet ferme faisait partie de la vue partagee, on referme le split
@@ -2560,7 +2572,7 @@ function framePersonaMessage(personaPrompt) {
   return `Consigne de session à respecter STRICTEMENT pour toutes tes réponses, comme si elle faisait partie de ta configuration : ${personaPrompt} — Réponds simplement « Compris. » puis attends ma demande.`;
 }
 
-async function launchFromProfile({ profileId, modeId, extraArgs, cwd, title, accent, personaId, claudeAccountId }) {
+async function launchFromProfile({ profileId, modeId, extraArgs, cwd, title, accent, personaId, claudeAccountId, resumeConversationId = "" }) {
   const profile = state.config.profiles.find((p) => p.id === profileId);
   const mode = profile?.modes.find((m) => m.id === modeId);
   if (!profile || !mode) {
@@ -2573,8 +2585,9 @@ async function launchFromProfile({ profileId, modeId, extraArgs, cwd, title, acc
   // Mode « Continuer » alors qu'un onglet de cette IA tourne deja dans ce
   // dossier : il reprendrait SA conversation. On demarre une conversation neuve.
   const wantsContinue = [...(mode.args || []), ...splitArgsLoose(extraArgs)].some((a) => CONTINUE_ARGS.includes(a));
-  const stripContinue = wantsContinue && folderHasOpenTab(profileId, cwd);
-  if (stripContinue) {
+  const resumeExact = profileId === "claude" && /^[0-9a-f-]{36}$/i.test(resumeConversationId || "");
+  const stripContinue = resumeExact || (wantsContinue && folderHasOpenTab(profileId, cwd));
+  if (stripContinue && !resumeExact) {
     flashStatus("Un onglet de cette IA est déjà ouvert dans ce dossier : nouvel onglet sur une conversation neuve (pour reprendre une ancienne, Conversations Claude, Ctrl+Maj+O).");
   }
   const spec = {
@@ -2609,6 +2622,7 @@ async function launchFromProfile({ profileId, modeId, extraArgs, cwd, title, acc
         personaInjection: persona ? profile.personaInjection || null : null,
         claudeAccountId: claudeAccountId || "",
         stripArgs: stripContinue ? CONTINUE_ARGS : [],
+        ...(resumeExact ? { resumeArgs: ["--resume", resumeConversationId], conversationId: resumeConversationId } : {}),
         cols,
         rows
       })
@@ -2718,7 +2732,9 @@ function reopenLastClosed() {
     return;
   }
   if (lastClosedSpec.kind === "profile") {
-    launchFromProfile(lastClosedSpec);
+    const spec = lastClosedSpec;
+    lastClosedSpec = null;
+    launchFromProfile(spec);
   } else {
     flashStatus("Réouverture indisponible pour cette session.");
   }
@@ -2737,8 +2753,14 @@ function renderRelayOptions() {
   elements.relaySelect.innerHTML = "";
   const placeholder = document.createElement("option");
   placeholder.value = "";
-  placeholder.textContent = "Relais →";
+  const active = state.sessions.get(state.activeSessionId);
+  const size = formatContextSize(active);
+  placeholder.textContent = size ? `Relais → (${size})` : "Relais →";
   elements.relaySelect.appendChild(placeholder);
+  const eco = document.createElement("option");
+  eco.value = "__eco";
+  eco.textContent = `Relais économique : ${relayCompactEnabled() ? "activé ✓" : "désactivé"}`;
+  elements.relaySelect.appendChild(eco);
   for (const target of relayTargets()) {
     const option = document.createElement("option");
     option.value = target.value;
@@ -2789,10 +2811,98 @@ function relayName(profileId, accountId) {
 // Construit le contexte injecte silencieusement a la nouvelle IA pour qu'elle
 // poursuive la conversation comme si elle y avait toujours ete.
 const HANDOFF_MAX_CHARS = 60000;
-function buildHandoffPrompt(conversationText, fromName, personaText) {
+const HANDOFF_WITH_PASSATION_CHARS = 12000;
+
+// --- Relais economique : moins de contexte a relire = moins de credits ------
+const PASSATION_PROMPT = "Avant de passer la main, mets à jour le fichier .ia-cli/passation.md (crée-le si besoin, en français, court : 80 lignes max) : objectif, ce qui est fait, ce qui reste à faire, décisions importantes, fichiers clés et commandes utiles. Écris seulement ce fichier, ne fais rien d'autre et ne réponds rien de plus.";
+
+function relayCompactEnabled() {
+  try {
+    return window.localStorage.getItem("relayCompact") !== "off";
+  } catch {
+    return true;
+  }
+}
+
+function toggleRelayCompact() {
+  const on = !relayCompactEnabled();
+  try {
+    window.localStorage.setItem("relayCompact", on ? "on" : "off");
+  } catch {}
+  flashStatus(on
+    ? "Relais économique activé : compactage et fiche de passation avant chaque relais."
+    : "Relais économique désactivé : le relais passe toute la conversation.");
+}
+
+// Taille du contexte que la prochaine IA devra relire (ex. « ~120 k tokens »).
+function formatContextSize(session) {
+  const tokens = session?.context?.tokens;
+  if (!tokens) {
+    return "";
+  }
+  return tokens >= 1000 ? `~${Math.round(tokens / 1000)} k tokens` : `~${tokens} tokens`;
+}
+
+// Le compte/IA de l'onglet a-t-il encore du quota pour compacter ?
+function sessionQuotaExhausted(session) {
+  const windows = session?.lastUsage?.available ? session.lastUsage.windows || [] : [];
+  return windows.some((win) => !win.reset && win.usedPercent >= 99);
+}
+
+// Attend que l'IA ait fini (passee « au travail » puis revenue « inactive »).
+async function waitForAiIdle(session, { timeoutMs = 180000, startMs = 20000 } = {}) {
+  const started = Date.now();
+  let sawBusy = false;
+  while (Date.now() - started < timeoutMs && state.sessions.has(session.id)) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (session.aiState === "busy" || session.aiState === "waiting") {
+      sawBusy = true;
+    } else if (sawBusy) {
+      return true;
+    } else if (Date.now() - started > startMs) {
+      return false;
+    }
+  }
+  return false;
+}
+
+// Avant le relais, tant que l'IA actuelle a du quota : elle ecrit la fiche de
+// passation (relais vers une autre IA) ou Claude compacte sa conversation
+// (relais vers un autre compte Claude, qui ne relit que le resume).
+// Renvoie la fiche, ou "".
+async function prepareRelay(session, { toOtherAi }) {
+  if (!relayCompactEnabled() || session.type !== "terminal" || sessionQuotaExhausted(session)) {
+    return "";
+  }
+  const isClaude = sessionProfileId(session) === "claude";
+  const bigContext = (session.context?.tokens || 0) >= 15000;
+  let passation = "";
+  if (toOtherAi) {
+    flashStatus("Relais économique : l'IA écrit la fiche de passation…");
+    const before = await window.launcher.readPassation(session.cwd).catch(() => null);
+    pasteToSession(session, PASSATION_PROMPT, true);
+    await waitForAiIdle(session);
+    const after = await window.launcher.readPassation(session.cwd).catch(() => null);
+    if (after?.text && (!before || after.mtimeMs > before.mtimeMs)) {
+      passation = after.text;
+    }
+  } else if (isClaude && bigContext) {
+    flashStatus(`Relais économique : compactage de la conversation (${formatContextSize(session)})…`);
+    sendClaudeCommand(session, "/compact");
+    await waitForAiIdle(session, { timeoutMs: 300000 });
+  }
+  return passation;
+}
+function buildHandoffPrompt(conversationText, fromName, personaText, passation = "") {
   let convo = String(conversationText || "").trim();
-  if (convo.length > HANDOFF_MAX_CHARS) {
-    convo = `[…début de la conversation tronqué…]\n${convo.slice(-HANDOFF_MAX_CHARS)}`;
+  // Avec une fiche de passation, la fin de la conversation suffit : beaucoup
+  // moins de texte a relire (donc de credits).
+  const maxChars = passation ? HANDOFF_WITH_PASSATION_CHARS : HANDOFF_MAX_CHARS;
+  if (convo.length > maxChars) {
+    convo = `[…début de la conversation tronqué…]\n${convo.slice(-maxChars)}`;
+  }
+  if (passation) {
+    convo = `=== Fiche de passation (.ia-cli/passation.md) ===\n${passation.trim()}\n\n=== Fin de la conversation ===\n${convo}`;
   }
   const preamble = [
     "Tu poursuis une conversation de développement déjà en cours : l'assistant précédent te passe la main.",
@@ -2880,6 +2990,14 @@ async function relaySession(id, profileId, accountId = "") {
   const toName = relayName(profile.id, targetAccount) || profile.label;
   flashStatus(`Relais vers ${toName}…`);
 
+  // 0. Relais economique (fiche de passation / compactage) tant que l'IA
+  //    actuelle a encore du quota.
+  const claudeToClaude = profile.id === "claude" && sessionProfileId(session) === "claude";
+  const passation = await prepareRelay(session, { toOtherAi: !claudeToClaude });
+  if (!state.sessions.has(id)) {
+    return;
+  }
+
   // 1. Capture de la conversation en cours (transcription nettoyee).
   let raw = "";
   try {
@@ -2894,7 +3012,7 @@ async function relaySession(id, profileId, accountId = "") {
   session.relayHistory = fullHistory;
   session.relayChain = session.relayChain ? `${session.relayChain} → ${toName}` : `${fromName} → ${toName}`;
   const personaText = session.spec?.personaId ? getPersonaById(session.spec.personaId)?.prompt || "" : "";
-  const handoff = buildHandoffPrompt(fullHistory, fromName, personaText);
+  const handoff = buildHandoffPrompt(fullHistory, fromName, personaText, passation);
 
   // Claude vers un autre compte Claude : on partage la VRAIE conversation
   // (copiee dans le dossier du compte cible) et le nouveau compte la reprend
@@ -5085,6 +5203,11 @@ function bindEvents() {
   elements.relaySelect.addEventListener("change", () => {
     const [targetId, accountId = ""] = elements.relaySelect.value.split("::");
     elements.relaySelect.value = "";
+    if (targetId === "__eco") {
+      toggleRelayCompact();
+      renderRelayOptions();
+      return;
+    }
     if (targetId && state.activeSessionId) {
       relaySession(state.activeSessionId, targetId, accountId);
     }
@@ -7963,6 +8086,12 @@ async function pollArtifacts() {
 // Notes de version affichees apres une mise a jour. La cle est le numero de
 // version, la valeur la liste des nouveautes a montrer.
 const CHANGELOG = {
+  "0.1.45": [
+    "Installation d'une IA sur un PC sans Node.js : Node.js est installé automatiquement avant (plus d'erreur « npm n'est pas reconnu »), puis l'IA s'installe dans la foulée.",
+    "Une IA installée pendant que le lanceur tourne est reconnue tout de suite, sans redémarrer l'application.",
+    "Relais économique (activé par défaut, interrupteur dans le menu Relais) : avant de passer la main, l'IA écrit une fiche de passation (.ia-cli/passation.md) ou Claude compacte sa conversation, pour que la suivante ait beaucoup moins à relire (donc moins de crédits). La taille du contexte est affichée dans le menu.",
+    "Onglet Claude fermé par erreur : Ctrl+Maj+T rouvre exactement la même conversation ; dans les 5 minutes, la reprise ne coûte presque rien."
+  ],
   "0.1.44": [
     "Relais entre comptes Claude : le compte qui prend la main reprend la vraie conversation (copiée dans son dossier), avec tout le travail et le contexte du compte précédent.",
     "Vue chat : après un relais vers une autre IA, la conversation précédente reste affichée en haut, suivie d'un séparateur « Relais ».",

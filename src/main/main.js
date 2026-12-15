@@ -935,7 +935,8 @@ function isElevated() {
   return platform.isElevated();
 }
 
-function checkCommand(command) {
+async function checkCommand(command) {
+  await platform.refreshPath();
   return platform.checkCommand(command);
 }
 
@@ -1422,7 +1423,9 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle("terminal:start", (_event, request) => {
+  ipcMain.handle("terminal:start", async (_event, request) => {
+    // CLI installee pendant que le lanceur tourne : PATH a jour avant le lancement.
+    await platform.refreshPath();
     const command = String(request.command || "").trim();
     if (!command) {
       throw new Error("Commande CLI manquante.");
@@ -1491,10 +1494,15 @@ app.whenReady().then(() => {
     });
   });
 
-  ipcMain.handle("terminal:run-command", (_event, request) => {
+  ipcMain.handle("terminal:run-command", async (_event, request) => {
+    await platform.refreshPath();
+    // Installation d'une CLI via npm : Node.js est installe d'abord s'il manque.
+    const commandLine = request.modeId === "install"
+      ? platform.withNodeBootstrap(request.commandLine)
+      : request.commandLine;
     return startShellSession({
       title: request.title,
-      commandLine: request.commandLine,
+      commandLine,
       cwd: request.cwd || app.getPath("home"),
       resumeId: request.resumeId,
       profileId: request.profileId,
@@ -1589,6 +1597,18 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle("claude:conversations", () => claudeHistory.listConversations());
+
+  // Fiche de passation du projet (.ia-cli/passation.md), ecrite par l'IA
+  // avant un relais : la suivante la lit au lieu de tout l'historique.
+  ipcMain.handle("project:read-passation", (_event, cwd) => {
+    try {
+      const file = path.join(String(cwd || ""), ".ia-cli", "passation.md");
+      const stat = fs.statSync(file);
+      return { text: fs.readFileSync(file, "utf8").slice(0, 20000), mtimeMs: stat.mtimeMs };
+    } catch {
+      return null;
+    }
+  });
 
   // Relais entre comptes Claude : copie la conversation de l'onglet (et ses
   // pieces jointes) dans le dossier du compte cible, qui peut alors la

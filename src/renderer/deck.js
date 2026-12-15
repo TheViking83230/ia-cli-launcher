@@ -419,6 +419,19 @@ function openRelayPopover(anchor = deck.el.relayButton) {
   }
   openDeckPopover(anchor, (pop) => {
     popTitle(pop, `Passer « ${session.title} » à…`);
+    const size = formatContextSize(session);
+    const eco = relayCompactEnabled();
+    popItem(pop, `Relais économique : ${eco ? "activé" : "désactivé"}`, () => {
+      toggleRelayCompact();
+      openRelayPopover(anchor);
+    }, {
+      iconName: "piggy-bank",
+      active: eco,
+      hint: size ? `contexte ${size}` : ""
+    }).title = eco
+      ? "Avant le relais, l'IA actuelle écrit une fiche de passation (vers une autre IA) ou Claude compacte la conversation (vers un autre compte) : beaucoup moins de texte à relire, donc de crédits."
+      : "Le relais passe toute la conversation (plus cher à relire).";
+    pop.appendChild(make("div", "deck-pop-sep"));
     for (const target of relayTargets(session)) {
       if (!target.accountId && authOf(target.profile.id).key === "off") {
         continue;

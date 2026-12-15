@@ -56,7 +56,7 @@ Roue dentee > « Theme et couleurs » : 9 couleurs ou une couleur personnalisee 
 - Profils inclus pour Claude Code, OpenAI Codex, Gemini CLI, Qwen Code, Aider, OpenCode, Cursor Agent et Amp.
 - Favoris multiples: les profils favoris remontent en haut de la liste.
 - Etat tokens par IA: detection locale des variables d'environnement et fichiers de connexion connus, sans afficher les secrets.
-- Bouton d'installation par profil, lance dans un onglet terminal.
+- Bouton d'installation par profil, lance dans un onglet terminal. Si Node.js (npm) est absent, il est installe d'abord automatiquement (Windows : winget, sinon l'installateur MSI officiel de nodejs.org ; Linux : NodeSource). La CLI installee est detectee sans redemarrer le lanceur.
 - Modes configurables par profil, dont les modes grant access quand ils sont documentes par le CLI.
 - Ajout de profils CLI personnalises.
 - Glisser-deposer de fichier: le chemin est colle dans le terminal actif (dans la vue chat : ajoute en piece jointe).
