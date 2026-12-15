@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Politique de confidentialité : IA CLI Launcher</title>
+  <link rel="icon" href="img/icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="wrap">
+      <img src="img/icon.png" alt="">
+      <a class="brand" href="/">IA CLI Launcher</a>
+      <nav>
+        <a href="/">Accueil</a>
+        <a href="confidentialite.html" aria-current="page">Confidentialité</a>
+        <a href="conditions.html">Conditions</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <article class="doc">
+      <h1>Politique de confidentialité</h1>
+      <p class="updated">Dernière mise à jour : 15 décembre 2026</p>
+
+      <p class="note"><strong>En bref :</strong> IA CLI Launcher est une application qui tourne sur ton ordinateur. Il n'y a pas de serveur IA CLI Launcher : tes données restent sur ton ordinateur et, si tu actives la synchronisation, dans ton propre Google Drive. L'éditeur n'y a jamais accès.</p>
+
+      <h2>1. Qui sommes-nous</h2>
+      <p>IA CLI Launcher est édité par Dev OpA. Pour toute question sur cette politique, ouvre un ticket sur <a href="https://github.com/TheViking83230/ia-cli-launcher/issues">la page GitHub du projet</a>.</p>
+
+      <h2>2. Données gardées sur ton ordinateur</h2>
+      <p>L'application enregistre localement, dans son dossier de données utilisateur :</p>
+      <ul>
+        <li>tes réglages et profils d'IA ;</li>
+        <li>la liste des onglets ouverts et l'historique des sessions (transcriptions des terminaux) ;</li>
+        <li>les comptes connectés (Google Drive, comptes Claude), dont les jetons sont chiffrés avec la protection du système (DPAPI sous Windows).</li>
+      </ul>
+      <p>Ces données ne sont envoyées à personne par l'application, sauf vers ton Google Drive si tu actives la synchronisation (voir section 3).</p>
+
+      <h2>3. Synchronisation avec Google Drive (facultative)</h2>
+      <p>Si tu choisis « Se connecter avec Google », l'application demande uniquement les autorisations suivantes :</p>
+      <ul>
+        <li><code>drive.appdata</code> : accès à un <strong>dossier privé propre à l'application</strong> dans ton Google Drive. L'application ne peut <strong>ni voir, ni lire, ni modifier</strong> tes autres fichiers Drive ;</li>
+        <li><code>openid</code> et <code>email</code> : ton adresse e-mail, seulement pour afficher le compte connecté dans l'application.</li>
+      </ul>
+      <p>Dans ce dossier privé, l'application enregistre ce qu'il faut pour retrouver ton travail sur tes autres ordinateurs : réglages et historique du lanceur, conversations avec les IA, et fichiers de tes projets synchronisés (hors fichiers qui se régénèrent, comme les dépendances installées).</p>
+      <p>Ces échanges se font <strong>directement entre ton ordinateur et Google</strong>. Ils ne passent par aucun serveur de l'éditeur, et l'éditeur n'a aucun moyen d'y accéder.</p>
+
+      <h2>4. Utilisation des données Google</h2>
+      <p>L'utilisation et le transfert vers toute autre application des informations reçues des API Google respectent la <a href="https://developers.google.com/terms/api-services-user-data-policy">Règle sur les données utilisateur des services d'API Google</a>, y compris les exigences d'utilisation limitée (<em>Limited Use</em>).</p>
+      <p>En particulier, les données de ton Google Drive :</p>
+      <ul>
+        <li>servent uniquement à la synchronisation de ton travail entre tes ordinateurs ;</li>
+        <li>ne sont ni vendues, ni transférées à des tiers, ni utilisées pour de la publicité ;</li>
+        <li>ne sont pas lues par des humains ;</li>
+        <li>ne servent pas à entraîner des modèles d'intelligence artificielle.</li>
+      </ul>
+
+      <h2>5. Arrêter la synchronisation et supprimer tes données</h2>
+      <ul>
+        <li>Dans l'application : « Déconnecter Google Drive » retire l'accès sur cet ordinateur. Les données locales sont conservées.</li>
+        <li>À tout moment, sur <a href="https://myaccount.google.com/permissions">la page des autorisations de ton compte Google</a>, tu peux retirer l'accès d'IA CLI Launcher.</li>
+        <li>Les données du dossier privé de l'application peuvent être supprimées depuis Google Drive : Paramètres → Gérer les applications → IA CLI Launcher → Supprimer les données d'application masquées.</li>
+        <li>Désinstaller l'application ne supprime pas ses données locales ; tu peux effacer son dossier de données utilisateur.</li>
+      </ul>
+
+      <h2>6. Autres connexions faites par l'application</h2>
+      <p>Pour fonctionner, l'application se connecte aussi :</p>
+      <ul>
+        <li>à GitHub, pour vérifier et télécharger ses mises à jour ;</li>
+        <li>aux sites officiels des outils que tu choisis d'installer (Node.js, Python, IA en ligne de commande, voix de synthèse) ;</li>
+        <li>au service d'Anthropic, pour afficher le quota restant de ton compte Claude.</li>
+      </ul>
+      <p>Les IA que tu lances (Claude Code, Codex, Gemini CLI…) sont des logiciels tiers : elles envoient tes demandes à leurs éditeurs selon leurs propres règles de confidentialité. L'application ne contient aucun outil de mesure d'audience ni de publicité.</p>
+
+      <h2>7. Modifications</h2>
+      <p>Si cette politique change, la date en haut de la page est mise à jour. Un changement important sera signalé dans les notes de version de l'application.</p>
+    </article>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <span>© 2026 Dev OpA</span>
+      <a href="confidentialite.html">Politique de confidentialité</a>
+      <a href="conditions.html">Conditions d'utilisation</a>
+      <a href="https://github.com/TheViking83230/ia-cli-launcher/issues">Contact</a>
+    </div>
+  </footer>
+</body>
+</html>
