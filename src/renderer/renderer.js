@@ -8192,6 +8192,12 @@ async function pollArtifacts() {
 // Notes de version affichees apres une mise a jour. La cle est le numero de
 // version, la valeur la liste des nouveautes a montrer.
 const CHANGELOG = {
+  "0.1.46": [
+    "Retrouve ton travail sur tous tes PC : connecte ton compte Google en un clic (roue dentée → Synchronisation), plus rien à configurer. Tout est rangé dans un dossier privé de ton propre Google Drive.",
+    "Tes conversations avec Claude te suivent : sur ton autre PC, « Reprendre » dans l'Historique rouvre la vraie conversation, même si le projet n'est pas au même endroit.",
+    "L'historique de tes PC est fusionné au lieu d'être écrasé, et les onglets ouverts restent propres à chaque PC.",
+    "Les fichiers des projets ne sont pas encore synchronisés : copie ou clone le projet sur l'autre PC (ça arrive dans une prochaine version)."
+  ],
   "0.1.45": [
     "Installation d'une IA sur un PC sans Node.js : Node.js est installé automatiquement avant (plus d'erreur « npm n'est pas reconnu »), puis l'IA s'installe dans la foulée.",
     "Une IA installée pendant que le lanceur tourne est reconnue tout de suite, sans redémarrer l'application.",

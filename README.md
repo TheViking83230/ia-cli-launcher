@@ -85,6 +85,18 @@ Les onglets ouverts au moment de la fermeture sont memorises et repris au demarr
 - Pour les CLI sans reprise native (Gemini, Qwen, Amp), l'affichage du terminal precedent (jusqu'a 200 Ko par onglet) est rejoue pour retrouver le fil visuellement.
 - Les donnees sont stockees localement dans le dossier de donnees utilisateur de l'application (`sessions.json` et un fichier d'historique par onglet sous `sessions/`). Aucun envoi reseau.
 
+## Travailler sur plusieurs PC (Google Drive)
+
+Roue dentee > « Synchronisation » > **Se connecter avec Google** (propose aussi au premier lancement). Un clic, rien a configurer : l'identifiant Google de l'application est livre avec elle.
+
+- Les donnees vont dans le dossier prive de l'application (`appDataFolder`) du Google Drive **de l'utilisateur** : l'application ne voit rien d'autre de son Drive, et aucun serveur de l'editeur n'intervient.
+- Synchronises : reglages, historique (fusionne entree par entree entre les PC), transcriptions, et les **conversations Claude** (avec la memoire du projet) des dossiers utilises dans le lanceur.
+- Les conversations sont rangees par projet (depot Git d'origine, sinon nom du dossier) et reposees au bon endroit sur l'autre PC juste avant le lancement de Claude : `--continue` et « Reprendre » retrouvent la vraie conversation meme si le projet n'est pas au meme chemin.
+- Pas encore synchronises : les fichiers des projets eux-memes, et les onglets ouverts (propres a chaque PC).
+- Synchro au demarrage, apres chaque activite (10 s de calme) et a la fermeture.
+
+Pour le mainteneur : l'identifiant OAuth (client « Application de bureau ») est dans `build/google-oauth.json`, hors depot ; `npm run release` refuse de publier sans lui. Pages exigees par Google : https://ia-cli-launcher.ldmstreaming.com (sources dans `site/`).
+
 ## Historique global
 
 Le bouton `Historique` (icone horloge, en haut a droite) ouvre une fenetre qui regroupe **tous les echanges de tous les onglets**, sessions terminees comprises.
