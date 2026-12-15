@@ -246,6 +246,12 @@ async function publish(token, assets, notes) {
   const notes = changelogNotes();
   console.log(notes.map((note) => `  - ${note}`).join("\n"));
 
+  // Identifiant Google de l'application (synchro Drive) : hors depot, mais
+  // indispensable dans le paquet, sinon la connexion Google est impossible.
+  if (!fs.existsSync(path.join(ROOT, "build", "google-oauth.json"))) {
+    fail("build/google-oauth.json manquant (identifiant OAuth Google de l'application, hors depot : demande-le au mainteneur).");
+  }
+
   const git = findGit();
   const dirty = capture(git, ["status", "--porcelain", "--untracked-files=no"]).stdout.trim();
   if (dirty && !args.has("--check")) {

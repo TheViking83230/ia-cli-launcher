@@ -15,7 +15,9 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
+const zlib = require("node:zlib");
 const { app, safeStorage, shell } = require("electron");
+const claudeSync = require("./claudeSync");
 
 const AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
@@ -24,8 +26,6 @@ const DRIVE_FILES = "https://www.googleapis.com/drive/v3/files";
 const DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files";
 const SCOPES = ["https://www.googleapis.com/auth/drive.appdata", "openid", "email"];
 
-// Fichiers de donnees du launcher synchronises (a la racine du dataDir).
-const DATA_FILES = ["profiles.json", "history.json", "sessions.json"];
 // Prefixe des transcriptions (un fichier par session, dans history/).
 const TRANSCRIPT_PREFIX = "htx__";
 
@@ -79,14 +79,44 @@ function decryptSecret(stored) {
 
 // --- Etat ------------------------------------------------------------------
 
-function getClientId() {
-  return String(loadSettings().clientId || "").trim();
+// Identifiant OAuth de l'application, livre avec elle (build/google-oauth.json,
+// copie dans les ressources du paquet) : l'utilisateur n'a rien a configurer.
+// Pour un client « Application de bureau », Google considere le secret comme
+// non confidentiel (il est forcement present dans l'application).
+let bundledClient;
+function getBundledClient() {
+  if (bundledClient !== undefined) {
+    return bundledClient;
+  }
+  bundledClient = null;
+  const candidates = [
+    path.join(process.resourcesPath || "", "google-oauth.json"),
+    path.join(app.getAppPath(), "build", "google-oauth.json")
+  ];
+  for (const file of candidates) {
+    try {
+      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      const client = data.installed || data;
+      if (client.client_id) {
+        bundledClient = { id: String(client.client_id), secret: String(client.client_secret || "") };
+        break;
+      }
+    } catch {}
+  }
+  return bundledClient;
 }
 
-// Pour un client OAuth Google de type "Application de bureau", l'echange du code
-// exige aussi le client_secret (non confidentiel pour ce type de client).
+// Identifiant saisi a la main (anciennes versions) prioritaire s'il existe deja,
+// pour ne pas casser une connexion faite avec : le refresh token y est lie.
+function getClientId() {
+  return String(loadSettings().clientId || "").trim() || getBundledClient()?.id || "";
+}
+
 function getClientSecret() {
-  return decryptSecret(loadSettings().clientSecret);
+  if (String(loadSettings().clientId || "").trim()) {
+    return decryptSecret(loadSettings().clientSecret);
+  }
+  return getBundledClient()?.secret || "";
 }
 
 function getRefreshToken() {
@@ -106,8 +136,10 @@ function getStatus() {
   return {
     configured: isConfigured(),
     connected: isConnected(),
-    clientId: getClientId(),
-    clientSecret: getClientSecret(),
+    // Identifiant livre avec l'application : connexion en un clic.
+    builtIn: Boolean(getBundledClient()),
+    clientId: String(s.clientId || ""),
+    clientSecret: s.clientId ? getClientSecret() : "",
     email: String(s.email || ""),
     lastSync: Number(s.lastSync || 0)
   };
@@ -301,19 +333,29 @@ async function getAccessToken() {
 
 // --- API Drive (appDataFolder) ---------------------------------------------
 
+// Liste complete (pagination : il peut y avoir des milliers de fichiers).
 async function driveListAppData() {
-  const token = await getAccessToken();
-  const url = `${DRIVE_FILES}?${new URLSearchParams({
-    spaces: "appDataFolder",
-    fields: "files(id,name,modifiedTime)",
-    pageSize: "1000"
-  })}`;
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error?.message || "Listing Drive impossible.");
-  }
-  return Array.isArray(data.files) ? data.files : [];
+  const files = [];
+  let pageToken = "";
+  do {
+    const token = await getAccessToken();
+    const params = new URLSearchParams({
+      spaces: "appDataFolder",
+      fields: "nextPageToken,files(id,name,modifiedTime,size)",
+      pageSize: "1000"
+    });
+    if (pageToken) {
+      params.set("pageToken", pageToken);
+    }
+    const res = await fetch(`${DRIVE_FILES}?${params}`, { headers: { Authorization: `Bearer ${token}` } });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data?.error?.message || "Listing Drive impossible.");
+    }
+    files.push(...(Array.isArray(data.files) ? data.files : []));
+    pageToken = data.nextPageToken || "";
+  } while (pageToken);
+  return files;
 }
 
 async function driveDownload(fileId) {
@@ -324,60 +366,96 @@ async function driveDownload(fileId) {
   if (!res.ok) {
     throw new Error("Téléchargement Drive impossible.");
   }
-  return res.text();
+  return Buffer.from(await res.arrayBuffer());
 }
 
-async function driveCreate(name, content) {
+// Envoi d'un fichier (creation si fileId vide, sinon remplacement du contenu).
+// Petit fichier : une requete « multipart ». Gros fichier (> 4 Mo) : envoi
+// « resumable » (la limite du multipart est de 5 Mo).
+const MULTIPART_MAX = 4 * 1024 * 1024;
+
+async function driveUpload({ fileId = "", name, buffer }) {
   const token = await getAccessToken();
-  const boundary = "ialauncher" + crypto.randomBytes(8).toString("hex");
-  const metadata = JSON.stringify({ name, parents: ["appDataFolder"] });
-  const body =
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n` +
-    `--${boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${content}\r\n` +
-    `--${boundary}--`;
-  const res = await fetch(`${DRIVE_UPLOAD}?uploadType=multipart&fields=id,modifiedTime`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": `multipart/related; boundary=${boundary}` },
-    body
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error?.message || "Envoi Drive impossible.");
+  const data = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer), "utf8");
+  const target = fileId ? `${DRIVE_UPLOAD}/${fileId}` : DRIVE_UPLOAD;
+  const method = fileId ? "PATCH" : "POST";
+  const metadata = fileId ? {} : { name, parents: ["appDataFolder"] };
+
+  if (data.length <= MULTIPART_MAX) {
+    const boundary = "ialauncher" + crypto.randomBytes(8).toString("hex");
+    const body = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
+        `--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`, "utf8"),
+      data,
+      Buffer.from(`\r\n--${boundary}--`, "utf8")
+    ]);
+    const res = await fetch(`${target}?uploadType=multipart&fields=id,modifiedTime`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": `multipart/related; boundary=${boundary}` },
+      body
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      throw new Error(json?.error?.message || "Envoi Drive impossible.");
+    }
+    return json;
   }
-  return data;
+
+  const start = await fetch(`${target}?uploadType=resumable&fields=id,modifiedTime`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json; charset=UTF-8",
+      "X-Upload-Content-Type": "application/octet-stream",
+      "X-Upload-Content-Length": String(data.length)
+    },
+    body: JSON.stringify(metadata)
+  });
+  const session = start.headers.get("location");
+  if (!start.ok || !session) {
+    throw new Error("Envoi Drive impossible (session).");
+  }
+  const res = await fetch(session, {
+    method: "PUT",
+    headers: { "Content-Type": "application/octet-stream", "Content-Length": String(data.length) },
+    body: data
+  });
+  const json = await res.json();
+  if (!res.ok) {
+    throw new Error(json?.error?.message || "Envoi Drive impossible.");
+  }
+  return json;
 }
 
-async function driveUpdate(fileId, content) {
-  const token = await getAccessToken();
-  const res = await fetch(`${DRIVE_UPLOAD}/${fileId}?uploadType=media&fields=id,modifiedTime`, {
-    method: "PATCH",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "text/plain; charset=UTF-8" },
-    body: content
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error?.message || "Mise à jour Drive impossible.");
-  }
-  return data;
-}
+// --- Synchronisation bidirectionnelle --------------------------------------
+// Par fichier, le plus recent gagne (tolerance 2 s), sauf l'historique qui est
+// fusionne entree par entree (deux PC ne s'effacent plus mutuellement).
+// sessions.json (onglets ouverts sur CE PC) n'est plus synchronise.
 
-// --- Synchronisation bidirectionnelle (le plus recent gagne, par fichier) --
+const LAUNCHER_FILES = ["profiles.json", "history.json"];
+const MAX_HISTORY = 500;
+
+// Fichiers compresses sur le Drive (conversations : texte JSON tres repetitif).
+function isCompressed(remoteName) {
+  return claudeSync.isRemoteName(remoteName);
+}
 
 // Convertit un nom Drive en chemin local (et sert aussi a valider un nom connu).
 function remoteToLocalPath(dataDir, remoteName) {
-  if (DATA_FILES.includes(remoteName)) {
+  if (LAUNCHER_FILES.includes(remoteName)) {
     return path.join(dataDir, remoteName);
   }
   if (remoteName.startsWith(TRANSCRIPT_PREFIX)) {
-    return path.join(dataDir, "history", remoteName.slice(TRANSCRIPT_PREFIX.length));
+    const file = remoteName.slice(TRANSCRIPT_PREFIX.length);
+    return /^[\w.-]+$/.test(file) ? path.join(dataDir, "history", file) : null;
   }
-  return null;
+  return claudeSync.remoteToLocalPath(remoteName);
 }
 
 // Liste les fichiers locaux synchronisables avec leur mtime (ms).
 function listLocalFiles(dataDir) {
   const out = new Map(); // remoteName -> { localPath, mtime }
-  for (const name of DATA_FILES) {
+  for (const name of LAUNCHER_FILES) {
     const p = path.join(dataDir, name);
     try {
       out.set(name, { localPath: p, mtime: fs.statSync(p).mtimeMs });
@@ -388,12 +466,16 @@ function listLocalFiles(dataDir) {
     for (const file of fs.readdirSync(historyDir)) {
       const p = path.join(historyDir, file);
       try {
-        if (fs.statSync(p).isFile()) {
-          out.set(TRANSCRIPT_PREFIX + file, { localPath: p, mtime: fs.statSync(p).mtimeMs });
+        const stat = fs.statSync(p);
+        if (stat.isFile()) {
+          out.set(TRANSCRIPT_PREFIX + file, { localPath: p, mtime: stat.mtimeMs });
         }
       } catch {}
     }
   } catch {}
+  for (const [name, info] of claudeSync.listCacheFiles()) {
+    out.set(name, info);
+  }
   return out;
 }
 
@@ -403,6 +485,44 @@ function touchLocal(localPath, isoTime) {
     const t = new Date(isoTime);
     fs.utimesSync(localPath, t, t);
   } catch {}
+}
+
+function readJsonArray(buffer) {
+  try {
+    const data = JSON.parse(Buffer.isBuffer(buffer) ? buffer.toString("utf8") : String(buffer));
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+}
+
+// Fusion de deux historiques : union par id ; pour un meme id, l'entree la plus
+// avancee (terminee, ou la plus recente) l'emporte.
+function mergeHistory(localEntries, remoteEntries) {
+  const byId = new Map();
+  const score = (entry) => Date.parse(entry?.endedAt || "") || Date.parse(entry?.startedAt || "") || 0;
+  for (const entry of [...remoteEntries, ...localEntries]) {
+    if (!entry?.id) {
+      continue;
+    }
+    const current = byId.get(entry.id);
+    if (!current || score(entry) >= score(current)) {
+      byId.set(entry.id, { ...current, ...entry });
+    }
+  }
+  return [...byId.values()]
+    .sort((a, b) => (Date.parse(b.startedAt || "") || 0) - (Date.parse(a.startedAt || "") || 0))
+    .slice(0, MAX_HISTORY);
+}
+
+function writeLocal(localPath, buffer, remoteName) {
+  fs.mkdirSync(path.dirname(localPath), { recursive: true });
+  fs.writeFileSync(localPath, isCompressed(remoteName) ? zlib.gunzipSync(buffer) : buffer);
+}
+
+function readForUpload(localPath, remoteName) {
+  const data = fs.readFileSync(localPath);
+  return isCompressed(remoteName) ? zlib.gzipSync(data) : data;
 }
 
 let syncing = false;
@@ -418,7 +538,11 @@ async function syncOnce(dataDir) {
   syncing = true;
   let pulled = 0;
   let pushed = 0;
+  let pulledHistory = false;
   try {
+    // Conversations Claude des projets du lanceur -> cache de synchro.
+    claudeSync.collect();
+
     const remoteFiles = await driveListAppData();
     const remoteByName = new Map();
     for (const f of remoteFiles) {
@@ -428,54 +552,57 @@ async function syncOnce(dataDir) {
 
     const allNames = new Set([...remoteByName.keys(), ...localByName.keys()]);
     for (const name of allNames) {
-      // On ignore tout nom qu'on ne sait pas remapper vers un fichier local.
-      if (!remoteToLocalPath(dataDir, name)) {
+      const localPath = remoteToLocalPath(dataDir, name);
+      // On ignore tout nom qu'on ne sait pas remapper vers un fichier local
+      // (dont l'ancien sessions.json : les onglets ouverts sont propres au PC).
+      if (!localPath) {
         continue;
       }
       const remote = remoteByName.get(name);
       const local = localByName.get(name);
 
-      if (remote && !local) {
-        // Present seulement sur le Drive -> on tire.
-        const localPath = remoteToLocalPath(dataDir, name);
-        if (!localPath) {
-          continue;
-        }
-        const content = await driveDownload(remote.id);
-        fs.mkdirSync(path.dirname(localPath), { recursive: true });
-        fs.writeFileSync(localPath, content, "utf8");
-        touchLocal(localPath, new Date(remote.mtime).toISOString());
-        pulled += 1;
-      } else if (local && !remote) {
-        // Present seulement en local -> on pousse.
-        const content = fs.readFileSync(local.localPath, "utf8");
-        const created = await driveCreate(name, content);
-        if (created?.modifiedTime) {
-          touchLocal(local.localPath, created.modifiedTime);
-        }
-        pushed += 1;
-      } else if (local && remote) {
-        // Present des deux cotes -> le plus recent gagne (tolerance 2 s).
-        if (remote.mtime > local.mtime + 2000) {
-          const localPath = remoteToLocalPath(dataDir, name);
-          const content = await driveDownload(remote.id);
-          fs.mkdirSync(path.dirname(localPath), { recursive: true });
-          fs.writeFileSync(localPath, content, "utf8");
+      try {
+        if (name === "history.json" && remote && local && Math.abs(remote.mtime - local.mtime) > 2000) {
+          // Historique : fusion au lieu d'ecraser.
+          const remoteEntries = readJsonArray(await driveDownload(remote.id));
+          const localEntries = readJsonArray(fs.readFileSync(localPath));
+          const merged = JSON.stringify(mergeHistory(localEntries, remoteEntries), null, 2);
+          if (merged !== JSON.stringify(localEntries, null, 2)) {
+            fs.writeFileSync(localPath, merged, "utf8");
+            pulled += 1;
+            pulledHistory = true;
+          }
+          const updated = merged !== JSON.stringify(remoteEntries, null, 2)
+            ? await driveUpload({ fileId: remote.id, buffer: Buffer.from(merged, "utf8") })
+            : null;
+          if (updated) {
+            pushed += 1;
+          }
+          touchLocal(localPath, updated?.modifiedTime || new Date(remote.mtime).toISOString());
+        } else if (remote && (!local || remote.mtime > local.mtime + 2000)) {
+          // Absent en local, ou plus recent sur le Drive -> on tire.
+          writeLocal(localPath, await driveDownload(remote.id), name);
           touchLocal(localPath, new Date(remote.mtime).toISOString());
           pulled += 1;
-        } else if (local.mtime > remote.mtime + 2000) {
-          const content = fs.readFileSync(local.localPath, "utf8");
-          const updated = await driveUpdate(remote.id, content);
-          if (updated?.modifiedTime) {
-            touchLocal(local.localPath, updated.modifiedTime);
+          if (name === "history.json") {
+            pulledHistory = true;
+          }
+        } else if (local && (!remote || local.mtime > remote.mtime + 2000)) {
+          // Absent du Drive, ou plus recent en local -> on pousse.
+          const result = await driveUpload({ fileId: remote?.id || "", name, buffer: readForUpload(local.localPath, name) });
+          if (result?.modifiedTime) {
+            touchLocal(local.localPath, result.modifiedTime);
           }
           pushed += 1;
         }
+      } catch (err) {
+        // Un fichier en echec n'arrete pas la synchro des autres.
+        console.warn(`[gdrive] ${name} : ${err?.message || err}`);
       }
     }
 
     saveSettings({ lastSync: Date.now() });
-    return { ok: true, pulled, pushed, lastSync: Date.now() };
+    return { ok: true, pulled, pushed, pulledHistory, lastSync: Date.now() };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
   } finally {

@@ -7,6 +7,7 @@ const { autoUpdater } = require("electron-updater");
 const { defaultProfiles, defaultPersonas } = require("./defaultProfiles");
 const platform = require("./platform");
 const gdrive = require("./gdrive");
+const claudeSync = require("./claudeSync");
 const pipeline = require("./pipeline");
 const usage = require("./usage");
 const conversation = require("./conversation");
@@ -162,8 +163,15 @@ function scheduleGdrivePush() {
         }
       })
       .catch(() => {});
-  }, 4000);
+  }, 10000);
 }
+
+// Conversations Claude synchronisees : celles des dossiers de projets connus du
+// lanceur (historique et onglets ouverts), pas tout l'historique de Claude.
+claudeSync.setCwdProvider(() => [
+  ...Array.from(sessions.values()).filter((s) => s.profileId === "claude").map((s) => s.cwd),
+  ...loadHistoryIndex().filter((entry) => entry.profileId === "claude").map((entry) => entry.cwd)
+]);
 
 function getSessionsPath() {
   return path.join(getDataDir(), "sessions.json");
@@ -249,6 +257,9 @@ function addHistoryEntry(session) {
     profileLabel: session.profileLabel || "",
     modeId: session.modeId || "",
     modeLabel: session.modeLabel || "",
+    // Conversation exacte (reprise depuis l'historique, y compris sur un autre PC).
+    claudeAccountId: session.claudeAccountId || "",
+    conversationId: session.conversationId || "",
     startedAt: new Date().toISOString(),
     endedAt: null
   });
@@ -1438,6 +1449,17 @@ app.whenReady().then(() => {
     const extraArgs = splitArgs(request.extraArgs).filter((arg) => !stripArgs.has(arg));
     let resumeArgs = splitArgs(request.resumeArgs);
     let conversationId = request.conversationId;
+    // Conversations Claude venues d'un autre PC (synchro Drive) : posees dans le
+    // dossier de ce projet sur CE PC, pour que --continue / --resume les trouvent.
+    if (request.profileId === "claude" && request.cwd) {
+      try {
+        claudeSync.materialize({
+          cwd: request.cwd,
+          configDir: claudeAccounts.configDirFor(claudeAccounts.resolveId(request.claudeAccountId || claudeAccounts.activeId())),
+          conversationId: resumeArgs[0] === "--resume" ? resumeArgs[1] : ""
+        });
+      } catch {}
+    }
     // Reprise d'une conversation Claude precise : si l'onglet a ete ferme avant
     // le premier message, Claude n'a jamais ecrit la conversation et
     // « --resume <id> » echouerait (« No conversation found »). On demarre
@@ -1586,6 +1608,7 @@ app.whenReady().then(() => {
         const conversationId = result[id]?.conversationId || "";
         if (conversationId && conversationId !== session.conversationId) {
           session.conversationId = conversationId;
+          updateHistoryEntry(id, { conversationId });
           changed = true;
         }
       }

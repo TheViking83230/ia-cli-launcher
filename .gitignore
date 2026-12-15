@@ -20,3 +20,7 @@ out/
 # livres. Le depot est public : pas de musique sous droits.
 /Son/
 installer/obj/
+
+# Identifiant OAuth Google de l'application (client de bureau), livre dans
+# l'application mais pas dans le depot public (detecte comme secret par GitHub).
+/build/google-oauth.json

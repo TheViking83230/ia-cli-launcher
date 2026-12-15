@@ -75,6 +75,10 @@
         "to": "piper/voices"
       },
       {
+        "from": "build/google-oauth.json",
+        "to": "google-oauth.json"
+      },
+      {
         "from": "build/piper-licenses.txt",
         "to": "piper/LICENCES.txt"
       },

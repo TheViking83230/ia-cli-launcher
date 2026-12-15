@@ -2372,7 +2372,10 @@ async function restoreSession(saved) {
   // Conversation exacte connue (onglet Claude ou Codex) : on reprend CELLE-CI,
   // pas « la derniere du dossier » (deux onglets dans le meme dossier
   // reprenaient sinon la meme conversation).
-  const exact = !cwdChanged && saved.conversationId ? conversationResume(saved.profileId, saved.conversationId) : null;
+  // Claude : la conversation exacte reste reprenable meme dans un autre dossier
+  // (synchro entre PC : le lanceur la recopie dans le dossier choisi).
+  const exactAllowed = !cwdChanged || saved.profileId === "claude";
+  const exact = exactAllowed && saved.conversationId ? conversationResume(saved.profileId, saved.conversationId) : null;
   // Sans identifiant exact, « la derniere du dossier » n'est sure que si cet
   // onglet est seul dans son dossier ; sinon on rouvre une CLI neuve avec le
   // texte sauvegarde plutot que de risquer la conversation d'un autre onglet.
@@ -2380,7 +2383,7 @@ async function restoreSession(saved) {
     folderHasOpenTab(saved.profileId, cwd) ||
     restoreBatch.some((other) => other !== saved && other.profileId === saved.profileId && sameFolder(other.cwd, cwd))
   );
-  const useResume = (Boolean(exact) || (canResume && !folderShared)) && !cwdChanged;
+  const useResume = Boolean(exact) || (canResume && !folderShared && !cwdChanged);
 
   // Si la CLI reprend elle-meme la conversation, inutile de rejouer (doublon).
   // Sinon (ou dossier changé) on rejoue le texte sauvegarde pour voir le fil.
@@ -4785,12 +4788,12 @@ function buildGdriveSection(gstatus) {
 
   const title = document.createElement("div");
   title.className = "gdrive-title";
-  title.innerHTML = '<i data-lucide="hard-drive"></i><span>Google Drive (sans logiciel à installer)</span>';
+  title.innerHTML = '<i data-lucide="hard-drive"></i><span>Retrouve ton travail sur tous tes PC</span>';
   section.appendChild(title);
 
   const desc = document.createElement("div");
   desc.className = "gdrive-desc";
-  desc.textContent = "Connecte directement ton Drive : pas besoin de Google Drive Desktop. Les données sont rangées dans un dossier privé propre à l'app (l'app ne voit rien d'autre de ton Drive).";
+  desc.textContent = "Connecte ton compte Google : ton historique et tes conversations avec Claude te suivent d'un ordinateur à l'autre, automatiquement. Tout est rangé dans un dossier privé de ton propre Google Drive (l'application ne voit rien d'autre de ton Drive).";
   section.appendChild(desc);
 
   const render = () => {
@@ -4850,8 +4853,31 @@ function buildGdriveSection(gstatus) {
 
       row.append(syncNow, disconnect);
       sbody.appendChild(row);
+    } else if (gstatus.builtIn) {
+      // Identifiant Google livre avec l'application : un seul bouton.
+      const row = document.createElement("div");
+      row.className = "gdrive-actions";
+      const connect = document.createElement("button");
+      connect.type = "button";
+      connect.className = "primary-button";
+      connect.textContent = "Se connecter avec Google";
+      connect.addEventListener("click", async () => {
+        connect.disabled = true;
+        connect.textContent = "Valide dans ton navigateur…";
+        const res = await connectGoogleDrive();
+        if (res?.ok) {
+          gstatus = res.status || { ...gstatus, connected: true, email: res.email };
+          render();
+          createIcons();
+        } else {
+          connect.disabled = false;
+          connect.textContent = "Se connecter avec Google";
+        }
+      });
+      row.appendChild(connect);
+      sbody.appendChild(row);
     } else {
-      // Champ identifiant client (PKCE desktop, non secret).
+      // Ancien mode (build sans identifiant integre) : saisie manuelle.
       const idLabel = document.createElement("div");
       idLabel.className = "shortcuts-label";
       idLabel.textContent = "Identifiant client OAuth Google (type « Application de bureau ») :";
@@ -4921,6 +4947,78 @@ function buildGdriveSection(gstatus) {
 
   render();
   return section;
+}
+
+// Connexion Google (navigateur) puis premiere synchro. Commun a la fenetre
+// Synchronisation et a l'accueil.
+async function connectGoogleDrive() {
+  const res = await window.launcher.gdriveConnect().catch((error) => ({ ok: false, error: error.message }));
+  if (res?.ok) {
+    flashStatus(`Connecté à Google (${res.email || ""}) : ton travail te suivra sur tes autres PC.`);
+    if (res.sync?.pulled > 0) {
+      await reloadAfterGdrivePull();
+    }
+  } else {
+    flashStatus(`Connexion Google impossible : ${res?.error || "erreur"}`);
+  }
+  return res;
+}
+
+// Accueil (une seule fois par PC) : proposer la synchro entre PC aux
+// utilisateurs qui ne savent pas qu'elle existe.
+async function maybeShowSyncWelcome() {
+  if (window.localStorage.getItem("syncWelcomeSeen")) {
+    return;
+  }
+  const status = await window.launcher.gdriveStatus().catch(() => null);
+  if (!status?.builtIn || status.connected) {
+    return;
+  }
+  window.localStorage.setItem("syncWelcomeSeen", "1");
+
+  const overlay = document.createElement("div");
+  overlay.className = "changelog-modal";
+  const dialog = document.createElement("div");
+  dialog.className = "changelog-dialog shortcuts-dialog";
+
+  const header = document.createElement("div");
+  header.className = "changelog-header";
+  header.innerHTML = '<i data-lucide="cloud"></i><span>Retrouve ton travail sur tous tes PC</span>';
+
+  const body = document.createElement("div");
+  body.className = "changelog-body shortcuts-body";
+  body.innerHTML = "<p>Connecte ton compte Google une fois : ton historique et tes conversations avec Claude te suivent d'un ordinateur à l'autre, automatiquement.</p>"
+    + "<p>Tout est rangé dans un dossier privé de <strong>ton</strong> Google Drive. L'application ne voit rien d'autre de ton Drive, et personne d'autre n'y a accès.</p>"
+    + "<p>Tu pourras le faire plus tard avec la roue dentée → Synchronisation.</p>";
+
+  const actions = document.createElement("div");
+  actions.className = "changelog-actions shortcuts-actions";
+  const later = document.createElement("button");
+  later.type = "button";
+  later.className = "ghost-button";
+  later.textContent = "Plus tard";
+  later.addEventListener("click", () => overlay.remove());
+  const connect = document.createElement("button");
+  connect.type = "button";
+  connect.className = "primary-button";
+  connect.textContent = "Se connecter avec Google";
+  connect.addEventListener("click", async () => {
+    connect.disabled = true;
+    connect.textContent = "Valide dans ton navigateur…";
+    const res = await connectGoogleDrive();
+    if (res?.ok) {
+      overlay.remove();
+    } else {
+      connect.disabled = false;
+      connect.textContent = "Se connecter avec Google";
+    }
+  });
+  actions.append(later, connect);
+
+  dialog.append(header, body, actions);
+  overlay.appendChild(dialog);
+  document.body.appendChild(overlay);
+  createIcons();
 }
 
 // Recharge config + historique apres avoir tire des donnees depuis le Drive.
@@ -5056,11 +5154,20 @@ async function openSyncModal() {
 
   const sub = document.createElement("div");
   sub.className = "changelog-sub";
-  sub.textContent = "Retrouve l'historique, les profils/personas et les sessions sur un autre PC : via un dossier déjà synchronisé (OneDrive, Dropbox…) ou directement avec Google Drive.";
+  sub.textContent = "Retrouve ton historique, tes réglages et tes conversations avec Claude sur tous tes PC.";
   dialog.appendChild(sub);
 
   const body = document.createElement("div");
   body.className = "changelog-body shortcuts-body";
+
+  // --- Google Drive natif : la methode simple, en premier ---
+  body.appendChild(buildGdriveSection(gstatus));
+
+  const advanced = document.createElement("div");
+  advanced.className = "shortcuts-label";
+  advanced.style.marginTop = "18px";
+  advanced.textContent = "Avancé : utiliser plutôt un dossier déjà synchronisé (OneDrive, Dropbox…)";
+  body.appendChild(advanced);
 
   const statusRow = document.createElement("div");
   statusRow.className = "sync-status";
@@ -5081,10 +5188,6 @@ async function openSyncModal() {
   note.className = "sync-note";
   note.innerHTML = "⚠️ Un seul PC à la fois (sinon conflits cloud). Les identifiants des CLI ne sont pas synchronisés.<br>L'application redémarrera pour appliquer le changement.";
   body.appendChild(note);
-
-  // --- Section Google Drive natif (sans installer Google Drive Desktop) ---
-  const gdriveSection = buildGdriveSection(gstatus);
-  body.appendChild(gdriveSection);
 
   dialog.appendChild(body);
 
@@ -5662,7 +5765,10 @@ async function resumeFromHistory() {
     profileId: entry.profileId,
     profileLabel: entry.profileLabel,
     modeId: entry.modeId,
-    modeLabel: entry.modeLabel
+    modeLabel: entry.modeLabel,
+    // Conversation exacte (aussi celle d'une session faite sur un autre PC).
+    claudeAccountId: entry.claudeAccountId || "",
+    conversationId: entry.conversationId || ""
   });
 }
 
@@ -8462,6 +8568,15 @@ async function init() {
 
   maybeShowChangelog();
   initJarvis();
+  // Accueil synchro entre PC, apres les notes de version si elles s'affichent.
+  const welcomeWhenFree = (tries = 0) => {
+    if (document.querySelector(".changelog-modal") && tries < 150) {
+      window.setTimeout(() => welcomeWhenFree(tries + 1), 2000);
+      return;
+    }
+    maybeShowSyncWelcome();
+  };
+  window.setTimeout(welcomeWhenFree, 1500);
 
   // Quota en temps reel de l'IA de l'onglet actif (inutile fenetre masquee).
   window.setInterval(() => {
